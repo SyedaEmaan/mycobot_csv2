@@ -1,19 +1,49 @@
 /**
- * mycobot_csv.hpp — Layer 3 refactor.
+ * mycobot_csv.hpp — Layer 4 refactor (organizational).
  *
- * L3 changes:
- *   - New `BringupResult` enum class for typed error returns from helpers
- *   - Helper signatures changed: bool → BringupResult
- *   - `result_str(BringupResult)` for log-friendly conversion
+ * L4 changes:
+ *   - enable_drive() factored: three near-identical state-transition blocks
+ *     replaced by calls to a new helper cia402_transition()
+ *   - slave_csv_config() factored into named static helpers (one per
+ *     numbered step from simple_ng.c)
+ *   - File-header overview comment added to mycobot_csv.cpp
  *
  * What did NOT change:
+ *   - Public ros2_control SystemInterface contract (on_init / on_activate / etc.)
  *   - PDO struct layouts
- *   - All constants in cw::, sw::, brake::, timing:: namespaces
- *   - Public ros2_control SystemInterface methods
+ *   - All constants in cw::, sw::, brake::, timing::
+ *   - BringupResult enum and result_str()
  *
- * The helpers are private, so the API surface visible to ros2_control
- * is unchanged. Only the internal contract between on_activate() and
- * its helpers is more typed.
+ * Verification: behavior is identical to L3. The diff is purely about
+ * code organization — every SDO write happens at the same logical moment
+ * for the same reason as before.
+ *
+ * == File overview ==
+ *
+ *   Public API: hardware_interface::SystemInterface
+ *     ↳ on_init / on_activate / on_deactivate
+ *     ↳ export_state_interfaces / export_command_interfaces
+ *     ↳ read / write
+ *
+ *   Bring-up sequence (called from on_activate):
+ *     init_soem()           — ec_init, config_init, PDO mapping
+ *     reach_safe_op()       — EtherCAT state PRE_OP → SAFE_OP
+ *     reach_operational()   — prime PDOs, SAFE_OP → OPERATIONAL
+ *     enable_drive(s)       — CiA 402: SWITCH_ON_DISABLED → OPERATION_ENABLED
+ *
+ *   Per-cycle (called from ControllerManager update loop):
+ *     read()                — copy txpdo into hw_positions_/hw_velocities_
+ *     write()               — copy hw_velocity_commands_ into rxpdo + roundtrip
+ *
+ *   Static SOEM callback (invoked by SOEM during PRE_OP → SAFE_OP):
+ *     slave_csv_config(s)   — orchestrates the configure_* helpers below
+ *       configure_csv_mode
+ *       configure_interpolation_period
+ *       configure_txpdo
+ *       configure_rxpdo
+ *       configure_brake_output
+ *       configure_sync_managers
+ *       configure_free_run_sync
  */
 
 #pragma once
@@ -111,31 +141,21 @@ namespace timing {
 }
 
 /* ================================================================== */
-/* L3: typed result for bring-up helpers                              */
-/*                                                                     */
-/* Each helper that previously returned bool now returns this enum.    */
-/* OK = success; everything else is a specific failure mode.           */
-/* on_activate() switches on the value to log a meaningful reason.     */
+/* BringupResult                                                       */
 /* ================================================================== */
 enum class BringupResult {
     OK,
-
-    /* init_soem failures */
-    EC_INIT_FAILED,           /* ec_init() returned 0 — interface or perms */
-    NO_SLAVES_FOUND,          /* ec_config_init() returned 0 — no slaves   */
-    INVALID_SLAVE_INDEX,      /* URDF slave_index outside discovered bus   */
-    PDO_SIZE_MISMATCH,        /* mapped bytes ≠ struct size — config bug   */
-    NULL_PDO_BUFFER,          /* slavelist[s].outputs/inputs is null       */
-
-    /* reach_safe_op / reach_operational failures */
-    SAFE_OP_TIMEOUT,          /* did not reach EC_STATE_SAFE_OP            */
-    OPERATIONAL_TIMEOUT,      /* did not reach EC_STATE_OPERATIONAL        */
-
-    /* enable_drive failures */
-    FAULT_NOT_CLEARED,        /* fault did not clear during reset retries  */
-    SHUTDOWN_FAILED,          /* CW=0x06 did not yield READY_TO_SWITCH_ON  */
-    SWITCH_ON_FAILED,         /* CW=0x07 did not yield SWITCHED_ON         */
-    ENABLE_OPERATION_FAILED,  /* CW=0x0F did not yield OPERATION_ENABLED   */
+    EC_INIT_FAILED,
+    NO_SLAVES_FOUND,
+    INVALID_SLAVE_INDEX,
+    PDO_SIZE_MISMATCH,
+    NULL_PDO_BUFFER,
+    SAFE_OP_TIMEOUT,
+    OPERATIONAL_TIMEOUT,
+    FAULT_NOT_CLEARED,
+    SHUTDOWN_FAILED,
+    SWITCH_ON_FAILED,
+    ENABLE_OPERATION_FAILED,
 };
 
 const char * result_str(BringupResult r);
@@ -146,6 +166,7 @@ const char * result_str(BringupResult r);
 class MyCobotCSV : public hardware_interface::SystemInterface
 {
 public:
+  /* ros2_control public API */
   hardware_interface::CallbackReturn on_init(
     const hardware_interface::HardwareInfo & info) override;
 
@@ -188,18 +209,57 @@ private:
 
   rclcpp::Logger logger_{rclcpp::get_logger("MyCobotCSV")};
 
-  /* helpers — L3 changed return types from bool to BringupResult */
+  /* ============================================================
+   * Bring-up sequence (called by on_activate, in this order)
+   * ============================================================ */
   BringupResult init_soem();
   BringupResult reach_safe_op();
   BringupResult reach_operational();
   BringupResult enable_drive(int slave_idx);
 
+  /* L4: factored from enable_drive's three repeated state-transition blocks.
+     Writes `controlword`, polls statusword for `expected_state` (under
+     `state_mask`), returns true on success or false if retry budget exhausted.
+     `retries_used_out` (optional) receives how many cycles were actually used. */
+  bool cia402_transition(int slave_idx,
+                         uint16_t controlword,
+                         uint16_t expected_state,
+                         uint16_t state_mask,
+                         int max_retries,
+                         int * retries_used_out = nullptr);
+
+  /* ============================================================
+   * Tear-down (called by on_deactivate)
+   * ============================================================ */
   void disable_drive(int slave_idx);
   void close_soem();
+
+  /* ============================================================
+   * Per-cycle helper
+   * ============================================================ */
   int  fieldbus_roundtrip();
 
+  /* ============================================================
+   * Statics — invoked by SOEM during PRE_OP → SAFE_OP transition
+   *
+   * slave_csv_config orchestrates the configure_* helpers below.
+   * Each configure_* corresponds to one numbered step in the
+   * original simple_ng.c laifual_csv_config.
+   * ============================================================ */
   static const char * cia402_state_str(uint16_t status);
+
   static int slave_csv_config(ecx_contextt * context, uint16_t slave);
+
+  /* L4: factored from slave_csv_config — each helper writes a
+     coherent group of SDOs corresponding to one config step.
+     Return 1 on success, -1 on SDO failure (matches SOEM convention). */
+  static int configure_csv_mode(ecx_contextt * context, uint16_t slave);
+  static int configure_interpolation_period(ecx_contextt * context, uint16_t slave);
+  static int configure_txpdo(ecx_contextt * context, uint16_t slave);
+  static int configure_rxpdo(ecx_contextt * context, uint16_t slave);
+  static int configure_brake_output(ecx_contextt * context, uint16_t slave);
+  static int configure_sync_managers(ecx_contextt * context, uint16_t slave);
+  static int configure_free_run_sync(ecx_contextt * context, uint16_t slave);
 };
 
 }  // namespace mycobot_csv

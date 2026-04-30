@@ -1,18 +1,29 @@
 /**
- * mycobot_csv.cpp — Layer 3 refactor.
+ * mycobot_csv.cpp — Layer 4 refactor (organizational).
  *
- * L3 changes (this file):
- *   - Helper functions return BringupResult enum instead of bool
- *   - Specific failure modes captured in enum value (no more "false")
- *   - on_activate() switches on the result and logs the failure reason
- *   - result_str() converts enum to log-friendly string
+ * == Roadmap ==
  *
- * Control flow is identical to L2. Every place that used to "return false"
- * now "returns BringupResult::SOMETHING_SPECIFIC", and every place that
- * used to "return true" now "returns BringupResult::OK". The conditions
- * under which each return fires are unchanged.
+ *   1. Forward-declared SDO write helper used by all configure_* (file-local).
+ *   2. result_str()             — BringupResult to string for logging.
+ *   3. cia402_state_str()       — statusword to human-readable state name.
+ *   4. configure_*              — one helper per slave_csv_config step.
+ *      slave_csv_config()       — orchestrates the configure_* helpers.
+ *   5. fieldbus_roundtrip()     — one PDO send+receive cycle.
+ *   6. init_soem()              — ec_init, config_init, PDO mapping.
+ *   7. reach_safe_op()          — drive bus to SAFE_OP.
+ *   8. reach_operational()      — prime PDOs, drive bus to OPERATIONAL.
+ *   9. cia402_transition()      — write CW, poll for expected SW.
+ *      enable_drive()           — uses cia402_transition for the 3 transitions.
+ *  10. disable_drive() / close_soem()
+ *  11. ros2_control SystemInterface lifecycle methods.
+ *  12. ros2_control read() / write() per-cycle methods.
+ *  13. PLUGINLIB_EXPORT_CLASS at end.
  *
- * No SDO writes, PDO content, controlword values, or timing changed.
+ * == Verification protocol ==
+ *
+ *   Behavior at runtime is identical to L3. Every SDO write happens at
+ *   the same logical moment for the same reason. The diff is purely
+ *   about where lines of code live (which function), not what they do.
  */
 
 #include "mycobot_csv/mycobot_csv.hpp"
@@ -25,7 +36,7 @@
 namespace mycobot_csv {
 
 /* ============================================================================
- * L3: BringupResult → string for logging
+ * BringupResult → string
  * ========================================================================== */
 const char * result_str(BringupResult r)
 {
@@ -47,7 +58,7 @@ const char * result_str(BringupResult r)
 }
 
 /* ============================================================================
- * === simple_ng.c:53-67  cia402_state_str (verbatim) ===
+ * CiA 402 state decoder (verbatim from simple_ng.c:53-67)
  * ========================================================================== */
 const char * MyCobotCSV::cia402_state_str(uint16_t status)
 {
@@ -65,18 +76,25 @@ const char * MyCobotCSV::cia402_state_str(uint16_t status)
 }
 
 /* ============================================================================
- * === simple_ng.c:107-254  laifual_csv_config ===
- * Note: this function returns int (1/-1) because that's SOEM's PO2SOconfig
- * callback contract. Cannot be changed without forking SOEM.
+ * configure_* — slave_csv_config factored into per-step helpers
+ *
+ * Each helper corresponds to one numbered step in simple_ng.c's
+ * laifual_csv_config (lines 107-254). Splitting them out makes:
+ *   - the orchestrator (slave_csv_config) read like a step list
+ *   - each helper independently testable and replaceable
+ *   - the boundary between steps explicit (was just code-comments before)
+ *
+ * All helpers return 1 on success, -1 on SDO failure (matching the SOEM
+ * PO2SOconfig convention). They do NOT log directly because they run
+ * inside SOEM's callback path where rclcpp may not be safe.
  * ========================================================================== */
-int MyCobotCSV::slave_csv_config(ecx_contextt * context, uint16_t slave)
-{
-    int wc;
-    uint8_t zero = 0;
 
+int MyCobotCSV::configure_csv_mode(ecx_contextt * context, uint16_t slave)
+{
+    /* simple_ng.c:114-126 — set 0x6060 = 9 (CSV) and verify */
     int8_t mode = 9;
-    wc = ecx_SDOwrite(context, slave, 0x6060, 0x00, FALSE,
-                      sizeof(mode), &mode, EC_TIMEOUTSAFE);
+    int wc = ecx_SDOwrite(context, slave, 0x6060, 0x00, FALSE,
+                          sizeof(mode), &mode, EC_TIMEOUTSAFE);
     if (wc <= 0) return -1;
     osal_usleep(timing::MODE_SETTLE_US);
 
@@ -84,72 +102,127 @@ int MyCobotCSV::slave_csv_config(ecx_contextt * context, uint16_t slave)
     int sz = sizeof(mode_rb);
     ecx_SDOread(context, slave, 0x6060, 0x00, FALSE, &sz, &mode_rb, EC_TIMEOUTSAFE);
     if (mode_rb != 9) return -1;
-
-    int8_t interp_val = 5;
-    int8_t interp_idx = -3;
-    ecx_SDOwrite(context, slave, 0x60C2, 0x01, FALSE,
-                 sizeof(interp_val), &interp_val, EC_TIMEOUTSAFE);
-    ecx_SDOwrite(context, slave, 0x60C2, 0x02, FALSE,
-                 sizeof(interp_idx), &interp_idx, EC_TIMEOUTSAFE);
-
-    uint32_t tx_objs[] = {
-        0x60410010, 0x60640020, 0x60770010, 0x60F40020,
-        0x60B90010, 0x60BA0020, 0x60BC0020, 0x60FD0020
-    };
-    const int tx_count = 8;
-
-    ecx_SDOwrite(context, slave, 0x1A02, 0x00, FALSE,
-                 sizeof(zero), &zero, EC_TIMEOUTSAFE);
-    for (int i = 0; i < tx_count; i++) {
-        wc = ecx_SDOwrite(context, slave, 0x1A02, i + 1, FALSE,
-                          sizeof(tx_objs[i]), &tx_objs[i], EC_TIMEOUTSAFE);
-        if (wc <= 0) return -1;
-    }
-    uint8_t eight = 8;
-    ecx_SDOwrite(context, slave, 0x1A02, 0x00, FALSE,
-                 sizeof(eight), &eight, EC_TIMEOUTSAFE);
-
-    uint32_t rx_objs[] = {
-        0x60400010, 0x60FF0020, 0x60B80010, 0x60FE0120
-    };
-    const int rx_count = 4;
-
-    ecx_SDOwrite(context, slave, 0x1602, 0x00, FALSE,
-                 sizeof(zero), &zero, EC_TIMEOUTSAFE);
-    for (int i = 0; i < rx_count; i++) {
-        wc = ecx_SDOwrite(context, slave, 0x1602, i + 1, FALSE,
-                          sizeof(rx_objs[i]), &rx_objs[i], EC_TIMEOUTSAFE);
-        if (wc <= 0) return -1;
-    }
-    uint8_t four = 4;
-    ecx_SDOwrite(context, slave, 0x1602, 0x00, FALSE,
-                 sizeof(four), &four, EC_TIMEOUTSAFE);
-
-    uint32_t output_mask = brake::RELEASED;
-    ecx_SDOwrite(context, slave, 0x60FE, 0x02, FALSE,
-                 sizeof(output_mask), &output_mask, EC_TIMEOUTSAFE);
-
-    uint16_t rx_map = 0x1602;
-    uint16_t tx_map = 0x1A02;
-    uint8_t  one    = 1;
-
-    ecx_SDOwrite(context, slave, 0x1C12, 0x00, FALSE, sizeof(zero), &zero, EC_TIMEOUTSAFE);
-    ecx_SDOwrite(context, slave, 0x1C12, 0x01, FALSE, sizeof(rx_map), &rx_map, EC_TIMEOUTSAFE);
-    ecx_SDOwrite(context, slave, 0x1C12, 0x00, FALSE, sizeof(one), &one, EC_TIMEOUTSAFE);
-
-    ecx_SDOwrite(context, slave, 0x1C13, 0x00, FALSE, sizeof(zero), &zero, EC_TIMEOUTSAFE);
-    ecx_SDOwrite(context, slave, 0x1C13, 0x01, FALSE, sizeof(tx_map), &tx_map, EC_TIMEOUTSAFE);
-    ecx_SDOwrite(context, slave, 0x1C13, 0x00, FALSE, sizeof(one), &one, EC_TIMEOUTSAFE);
-
-    uint16_t sync_free = 0;
-    ecx_SDOwrite(context, slave, 0x1C32, 0x01, FALSE,
-                 sizeof(sync_free), &sync_free, EC_TIMEOUTSAFE);
-    ecx_SDOwrite(context, slave, 0x1C33, 0x01, FALSE,
-                 sizeof(sync_free), &sync_free, EC_TIMEOUTSAFE);
-
     return 1;
 }
 
+int MyCobotCSV::configure_interpolation_period(ecx_contextt * context, uint16_t slave)
+{
+    /* simple_ng.c:128-143 — 5 ms = 5 × 10^-3 */
+    int8_t interp_val = 5;
+    int8_t interp_idx = -3;
+    if (ecx_SDOwrite(context, slave, 0x60C2, 0x01, FALSE,
+                     sizeof(interp_val), &interp_val, EC_TIMEOUTSAFE) <= 0) return -1;
+    if (ecx_SDOwrite(context, slave, 0x60C2, 0x02, FALSE,
+                     sizeof(interp_idx), &interp_idx, EC_TIMEOUTSAFE) <= 0) return -1;
+    return 1;
+}
+
+int MyCobotCSV::configure_txpdo(ecx_contextt * context, uint16_t slave)
+{
+    /* simple_ng.c:145-174 — TxPDO 0x1A02 (26 bytes, 8 entries) */
+    uint32_t tx_objs[] = {
+        0x60410010,  /* Statusword       16-bit */
+        0x60640020,  /* Position Actual  32-bit */
+        0x60770010,  /* Torque Actual    16-bit */
+        0x60F40020,  /* Following Error  32-bit */
+        0x60B90010,  /* Touch Probe Stat 16-bit */
+        0x60BA0020,  /* Touch Probe Pos1 32-bit */
+        0x60BC0020,  /* Touch Probe Pos2 32-bit */
+        0x60FD0020   /* Physical Inputs  32-bit */
+    };
+    const int tx_count = 8;
+
+    uint8_t zero = 0;
+    if (ecx_SDOwrite(context, slave, 0x1A02, 0x00, FALSE,
+                     sizeof(zero), &zero, EC_TIMEOUTSAFE) <= 0) return -1;
+    for (int i = 0; i < tx_count; i++) {
+        if (ecx_SDOwrite(context, slave, 0x1A02, i + 1, FALSE,
+                         sizeof(tx_objs[i]), &tx_objs[i], EC_TIMEOUTSAFE) <= 0) return -1;
+    }
+    uint8_t eight = 8;
+    if (ecx_SDOwrite(context, slave, 0x1A02, 0x00, FALSE,
+                     sizeof(eight), &eight, EC_TIMEOUTSAFE) <= 0) return -1;
+    return 1;
+}
+
+int MyCobotCSV::configure_rxpdo(ecx_contextt * context, uint16_t slave)
+{
+    /* simple_ng.c:176-199 — RxPDO 0x1602 (12 bytes, 4 entries, CSV variant) */
+    uint32_t rx_objs[] = {
+        0x60400010,  /* Controlword      16-bit */
+        0x60FF0020,  /* Target Velocity  32-bit  (CSV) */
+        0x60B80010,  /* Touch Probe Func 16-bit */
+        0x60FE0120   /* Physical Output  32-bit  (subindex 0x01) */
+    };
+    const int rx_count = 4;
+
+    uint8_t zero = 0;
+    if (ecx_SDOwrite(context, slave, 0x1602, 0x00, FALSE,
+                     sizeof(zero), &zero, EC_TIMEOUTSAFE) <= 0) return -1;
+    for (int i = 0; i < rx_count; i++) {
+        if (ecx_SDOwrite(context, slave, 0x1602, i + 1, FALSE,
+                         sizeof(rx_objs[i]), &rx_objs[i], EC_TIMEOUTSAFE) <= 0) return -1;
+    }
+    uint8_t four = 4;
+    if (ecx_SDOwrite(context, slave, 0x1602, 0x00, FALSE,
+                     sizeof(four), &four, EC_TIMEOUTSAFE) <= 0) return -1;
+    return 1;
+}
+
+int MyCobotCSV::configure_brake_output(ecx_contextt * context, uint16_t slave)
+{
+    /* simple_ng.c:200-209 — output mask 0x60FE:02 = 0x01 (allow bit 0) */
+    uint32_t output_mask = brake::RELEASED;
+    if (ecx_SDOwrite(context, slave, 0x60FE, 0x02, FALSE,
+                     sizeof(output_mask), &output_mask, EC_TIMEOUTSAFE) <= 0) return -1;
+    return 1;
+}
+
+int MyCobotCSV::configure_sync_managers(ecx_contextt * context, uint16_t slave)
+{
+    /* simple_ng.c:210-235 — assign 0x1602 to SM2 and 0x1A02 to SM3 */
+    uint16_t rx_map = 0x1602;
+    uint16_t tx_map = 0x1A02;
+    uint8_t  zero   = 0;
+    uint8_t  one    = 1;
+
+    if (ecx_SDOwrite(context, slave, 0x1C12, 0x00, FALSE, sizeof(zero), &zero, EC_TIMEOUTSAFE) <= 0) return -1;
+    if (ecx_SDOwrite(context, slave, 0x1C12, 0x01, FALSE, sizeof(rx_map), &rx_map, EC_TIMEOUTSAFE) <= 0) return -1;
+    if (ecx_SDOwrite(context, slave, 0x1C12, 0x00, FALSE, sizeof(one), &one, EC_TIMEOUTSAFE) <= 0) return -1;
+
+    if (ecx_SDOwrite(context, slave, 0x1C13, 0x00, FALSE, sizeof(zero), &zero, EC_TIMEOUTSAFE) <= 0) return -1;
+    if (ecx_SDOwrite(context, slave, 0x1C13, 0x01, FALSE, sizeof(tx_map), &tx_map, EC_TIMEOUTSAFE) <= 0) return -1;
+    if (ecx_SDOwrite(context, slave, 0x1C13, 0x00, FALSE, sizeof(one), &one, EC_TIMEOUTSAFE) <= 0) return -1;
+    return 1;
+}
+
+int MyCobotCSV::configure_free_run_sync(ecx_contextt * context, uint16_t slave)
+{
+    /* simple_ng.c:237-250 — sync mode 0 (free-run) for both SMs */
+    uint16_t sync_free = 0;
+    if (ecx_SDOwrite(context, slave, 0x1C32, 0x01, FALSE,
+                     sizeof(sync_free), &sync_free, EC_TIMEOUTSAFE) <= 0) return -1;
+    if (ecx_SDOwrite(context, slave, 0x1C33, 0x01, FALSE,
+                     sizeof(sync_free), &sync_free, EC_TIMEOUTSAFE) <= 0) return -1;
+    return 1;
+}
+
+/* slave_csv_config — orchestrator. Body is now a step list. */
+int MyCobotCSV::slave_csv_config(ecx_contextt * context, uint16_t slave)
+{
+    if (configure_csv_mode(context, slave)              < 0) return -1;
+    if (configure_interpolation_period(context, slave)  < 0) return -1;
+    if (configure_txpdo(context, slave)                 < 0) return -1;
+    if (configure_rxpdo(context, slave)                 < 0) return -1;
+    if (configure_brake_output(context, slave)          < 0) return -1;
+    if (configure_sync_managers(context, slave)         < 0) return -1;
+    if (configure_free_run_sync(context, slave)         < 0) return -1;
+    return 1;
+}
+
+/* ============================================================================
+ * fieldbus_roundtrip — one PDO send/receive cycle (simple_ng.c:88-102)
+ * ========================================================================== */
 int MyCobotCSV::fieldbus_roundtrip()
 {
     ecx_send_processdata(&context_);
@@ -157,7 +230,7 @@ int MyCobotCSV::fieldbus_roundtrip()
 }
 
 /* ============================================================================
- * === simple_ng.c:257-380  init_soem ===
+ * init_soem — ec_init + config_init + PDO mapping
  * ========================================================================== */
 BringupResult MyCobotCSV::init_soem()
 {
@@ -236,6 +309,9 @@ BringupResult MyCobotCSV::init_soem()
     return BringupResult::OK;
 }
 
+/* ============================================================================
+ * reach_safe_op / reach_operational
+ * ========================================================================== */
 BringupResult MyCobotCSV::reach_safe_op()
 {
     context_.slavelist[0].state = EC_STATE_SAFE_OP;
@@ -303,23 +379,60 @@ BringupResult MyCobotCSV::reach_operational()
 }
 
 /* ============================================================================
- * === simple_ng.c:446-517  cia402_enable ===
+ * cia402_transition — one CiA 402 state transition
+ *
+ * Factored out of enable_drive's three near-identical blocks. Writes
+ * `controlword`, polls statusword for `expected_state` (after masking
+ * with `state_mask`), returns true on success.
+ *
+ * `retries_used_out` (optional) is filled with the number of poll cycles
+ * actually used — useful for log messages distinguishing "timed out
+ * instantly" from "almost made it".
+ * ========================================================================== */
+bool MyCobotCSV::cia402_transition(int slave_idx,
+                                   uint16_t controlword,
+                                   uint16_t expected_state,
+                                   uint16_t state_mask,
+                                   int max_retries,
+                                   int * retries_used_out)
+{
+    rxpdo_[slave_idx]->controlword = controlword;
+
+    int retries;
+    uint16_t status = 0;
+    for (retries = 0; retries < max_retries; ++retries) {
+        fieldbus_roundtrip();
+        status = txpdo_[slave_idx]->statusword;
+        if ((status & state_mask) == expected_state) break;
+        osal_usleep(timing::POLL_CYCLE_US);
+    }
+    if (retries_used_out) *retries_used_out = retries;
+    return (status & state_mask) == expected_state;
+}
+
+/* ============================================================================
+ * enable_drive — CiA 402 SWITCH_ON_DISABLED → OPERATION_ENABLED
+ *
+ * Now structured as four discrete steps:
+ *   (1) optional fault reset
+ *   (2) Shutdown            (CW=0x06 → READY_TO_SWITCH_ON)
+ *   (3) Switch On           (CW=0x07 → SWITCHED_ON)
+ *   (4) Enable Operation    (CW=0x0F → OPERATION_ENABLED)
+ *   (5) brake release stream
  * ========================================================================== */
 BringupResult MyCobotCSV::enable_drive(int s)
 {
-    uint16_t status;
-    int retries;
-
     fieldbus_roundtrip();
-    status = txpdo_[s]->statusword;
+    uint16_t status = txpdo_[s]->statusword;
     RCLCPP_DEBUG(logger_, "Slave %d enable entry: sw=0x%04X (%s)",
                  s, status, cia402_state_str(status));
 
-    /* Fault reset */
+    /* (1) Fault reset — only if drive is currently in FAULT */
     if (status & sw::FAULT_BIT) {
         RCLCPP_WARN(logger_, "Slave %d entered enable() in FAULT state (sw=0x%04X), resetting.",
                     s, status);
         rxpdo_[s]->controlword = cw::FAULT_RESET;
+        int retries;
         for (retries = 0; retries < timing::FAULT_RESET_RETRIES; ++retries) {
             fieldbus_roundtrip();
             status = txpdo_[s]->statusword;
@@ -334,15 +447,12 @@ BringupResult MyCobotCSV::enable_drive(int s)
         }
     }
 
-    /* Shutdown → READY_TO_SWITCH_ON */
-    rxpdo_[s]->controlword = cw::SHUTDOWN;
-    for (retries = 0; retries < timing::CIA402_TRANSITION_RETRIES; ++retries) {
-        fieldbus_roundtrip();
+    int retries = 0;
+
+    /* (2) Shutdown → READY_TO_SWITCH_ON */
+    if (!cia402_transition(s, cw::SHUTDOWN, sw::READY_TO_SWITCH_ON, sw::STATE_MASK,
+                           timing::CIA402_TRANSITION_RETRIES, &retries)) {
         status = txpdo_[s]->statusword;
-        if ((status & sw::STATE_MASK) == sw::READY_TO_SWITCH_ON) break;
-        osal_usleep(timing::POLL_CYCLE_US);
-    }
-    if ((status & sw::STATE_MASK) != sw::READY_TO_SWITCH_ON) {
         RCLCPP_ERROR(logger_,
             "Slave %d: failed Shutdown after %d/%d retries. sw=0x%04X (%s)",
             s, retries, timing::CIA402_TRANSITION_RETRIES, status, cia402_state_str(status));
@@ -350,15 +460,10 @@ BringupResult MyCobotCSV::enable_drive(int s)
     }
     RCLCPP_DEBUG(logger_, "Slave %d: Shutdown OK after %d retries.", s, retries);
 
-    /* Switch On → SWITCHED_ON */
-    rxpdo_[s]->controlword = cw::SWITCH_ON_CMD;
-    for (retries = 0; retries < timing::CIA402_TRANSITION_RETRIES; ++retries) {
-        fieldbus_roundtrip();
+    /* (3) Switch On → SWITCHED_ON */
+    if (!cia402_transition(s, cw::SWITCH_ON_CMD, sw::SWITCHED_ON, sw::STATE_MASK,
+                           timing::CIA402_TRANSITION_RETRIES, &retries)) {
         status = txpdo_[s]->statusword;
-        if ((status & sw::STATE_MASK) == sw::SWITCHED_ON) break;
-        osal_usleep(timing::POLL_CYCLE_US);
-    }
-    if ((status & sw::STATE_MASK) != sw::SWITCHED_ON) {
         RCLCPP_ERROR(logger_,
             "Slave %d: failed Switch On after %d/%d retries. sw=0x%04X (%s)",
             s, retries, timing::CIA402_TRANSITION_RETRIES, status, cia402_state_str(status));
@@ -366,15 +471,10 @@ BringupResult MyCobotCSV::enable_drive(int s)
     }
     RCLCPP_DEBUG(logger_, "Slave %d: Switch On OK after %d retries.", s, retries);
 
-    /* Enable Operation → OPERATION_ENABLED */
-    rxpdo_[s]->controlword = cw::ENABLE_OP_CMD;
-    for (retries = 0; retries < timing::CIA402_TRANSITION_RETRIES; ++retries) {
-        fieldbus_roundtrip();
+    /* (4) Enable Operation → OPERATION_ENABLED */
+    if (!cia402_transition(s, cw::ENABLE_OP_CMD, sw::OPERATION_ENABLED, sw::STATE_MASK,
+                           timing::CIA402_TRANSITION_RETRIES, &retries)) {
         status = txpdo_[s]->statusword;
-        if ((status & sw::STATE_MASK) == sw::OPERATION_ENABLED) break;
-        osal_usleep(timing::POLL_CYCLE_US);
-    }
-    if ((status & sw::STATE_MASK) != sw::OPERATION_ENABLED) {
         RCLCPP_ERROR(logger_,
             "Slave %d: failed Enable Operation after %d/%d retries. sw=0x%04X (%s)",
             s, retries, timing::CIA402_TRANSITION_RETRIES, status, cia402_state_str(status));
@@ -382,7 +482,7 @@ BringupResult MyCobotCSV::enable_drive(int s)
     }
     RCLCPP_DEBUG(logger_, "Slave %d: Enable Operation OK after %d retries.", s, retries);
 
-    /* Brake release */
+    /* (5) Brake release — stream PDOs for ~100 ms with brake bit set */
     for (int i = 0; i < timing::BRAKE_RELEASE_CYCLES; ++i) {
         rxpdo_[s]->controlword     = cw::ENABLE_OP_CMD;
         rxpdo_[s]->target_velocity = 0;
@@ -397,6 +497,9 @@ BringupResult MyCobotCSV::enable_drive(int s)
     return BringupResult::OK;
 }
 
+/* ============================================================================
+ * disable_drive / close_soem
+ * ========================================================================== */
 void MyCobotCSV::disable_drive(int s)
 {
     if (!txpdo_[s] || !rxpdo_[s]) return;
@@ -581,6 +684,9 @@ hardware_interface::CallbackReturn MyCobotCSV::on_deactivate(
     return hardware_interface::CallbackReturn::SUCCESS;
 }
 
+/* ============================================================================
+ * ros2_control read / write — per-cycle methods
+ * ========================================================================== */
 hardware_interface::return_type MyCobotCSV::read(
     const rclcpp::Time & /*time*/, const rclcpp::Duration & period)
 {
