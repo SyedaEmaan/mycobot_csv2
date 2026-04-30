@@ -76,7 +76,9 @@ ros2 launch mycobot_csv verify.launch.py
 Then in another terminal:
 
 ```bash
+export RMW_IMPLEMENTATION=rmw_fastrtps_cpp 
 # Spin
+
 ros2 topic pub --once /forward_velocity_controller/commands \
   std_msgs/msg/Float64MultiArray "{data: [0.2]}"
 
