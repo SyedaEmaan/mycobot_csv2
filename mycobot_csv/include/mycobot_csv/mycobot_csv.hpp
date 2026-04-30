@@ -1,18 +1,19 @@
 /**
- * mycobot_csv.hpp — Layer 1 refactor of strict mirror.
+ * mycobot_csv.hpp — Layer 3 refactor.
  *
- * L1 changes:
- *   - C #define macros for CiA 402 bits → C++ constexpr constants
- *   - Constants scoped inside the namespace (no global pollution)
- *   - Magic numbers from .cpp lifted into named timing constants here
+ * L3 changes:
+ *   - New `BringupResult` enum class for typed error returns from helpers
+ *   - Helper signatures changed: bool → BringupResult
+ *   - `result_str(BringupResult)` for log-friendly conversion
  *
  * What did NOT change:
- *   - PDO struct memory layout (still packed, same field order)
- *   - Numeric values of any constant
- *   - Class shape, method signatures, member variables
+ *   - PDO struct layouts
+ *   - All constants in cw::, sw::, brake::, timing:: namespaces
+ *   - Public ros2_control SystemInterface methods
  *
- * Verification at this layer: compile, run hardware test 3.2 + 3.3.
- * Behavior must be indistinguishable from L0.
+ * The helpers are private, so the API surface visible to ros2_control
+ * is unchanged. Only the internal contract between on_activate() and
+ * its helpers is more typed.
  */
 
 #pragma once
@@ -33,14 +34,14 @@ extern "C" {
 namespace mycobot_csv {
 
 /* ================================================================== */
-/* PDO structures — byte-for-byte identical to simple_ng.c (verbatim) */
+/* PDO structures — verbatim from simple_ng.c                         */
 /* ================================================================== */
 typedef struct __attribute__((packed)) {
     uint16_t controlword;
-    int32_t  target_velocity;   /* 0x60FF:00  Target Velocity 32-bit */
+    int32_t  target_velocity;
     uint16_t touch_probe_func;
     uint32_t physical_output;
-} csv_rxpdo_t;  /* 12 bytes */
+} csv_rxpdo_t;
 
 typedef struct __attribute__((packed)) {
     uint16_t statusword;
@@ -51,11 +52,10 @@ typedef struct __attribute__((packed)) {
     int32_t  touch_probe_pos1;
     int32_t  touch_probe_pos2;
     uint32_t physical_inputs;
-} csv_txpdo_t;  /* 26 bytes */
+} csv_txpdo_t;
 
 /* ================================================================== */
-/* CiA 402 controlword bit positions                                  */
-/* (was: #define CW_SWITCH_ON (1<<0), etc.)                           */
+/* CiA 402 controlword bits & composed values                         */
 /* ================================================================== */
 namespace cw {
     constexpr uint16_t SWITCH_ON         = 1u << 0;
@@ -64,15 +64,13 @@ namespace cw {
     constexpr uint16_t ENABLE_OPERATION  = 1u << 3;
     constexpr uint16_t FAULT_RESET       = 1u << 7;
 
-    /* Standard composed controlwords for the CiA 402 state machine */
-    constexpr uint16_t SHUTDOWN          = QUICK_STOP | ENABLE_VOLTAGE;                                       /* 0x06 */
-    constexpr uint16_t SWITCH_ON_CMD     = QUICK_STOP | ENABLE_VOLTAGE | SWITCH_ON;                           /* 0x07 */
-    constexpr uint16_t ENABLE_OP_CMD     = QUICK_STOP | ENABLE_VOLTAGE | SWITCH_ON | ENABLE_OPERATION;        /* 0x0F */
+    constexpr uint16_t SHUTDOWN          = QUICK_STOP | ENABLE_VOLTAGE;
+    constexpr uint16_t SWITCH_ON_CMD     = QUICK_STOP | ENABLE_VOLTAGE | SWITCH_ON;
+    constexpr uint16_t ENABLE_OP_CMD     = QUICK_STOP | ENABLE_VOLTAGE | SWITCH_ON | ENABLE_OPERATION;
 }
 
 /* ================================================================== */
 /* CiA 402 statusword patterns                                        */
-/* (was: #define SW_READY_TO_SWITCH_ON 0x0021, etc.)                  */
 /* ================================================================== */
 namespace sw {
     constexpr uint16_t READY_TO_SWITCH_ON = 0x0021;
@@ -83,7 +81,7 @@ namespace sw {
 }
 
 /* ================================================================== */
-/* Brake control (physical_output bit 0 maps to brake relay DO1)      */
+/* Brake control                                                      */
 /* ================================================================== */
 namespace brake {
     constexpr uint32_t RELEASED = 0x00000001u;
@@ -91,34 +89,56 @@ namespace brake {
 }
 
 /* ================================================================== */
-/* Timing constants — was bare integers in the .cpp body              */
-/* All durations in microseconds unless noted.                        */
+/* Timing constants                                                   */
 /* ================================================================== */
 namespace timing {
-    /* Sleeps used while polling for a state transition or settle. */
-    constexpr int POLL_CYCLE_US        =   5'000;   /* 5 ms — matches drive interpolation period */
-    constexpr int MODE_SETTLE_US       =  50'000;   /* 50 ms — wait after writing mode (0x6060)  */
-    constexpr int ERROR_ACK_SETTLE_US  = 100'000;   /* 100 ms — after acking a slave error      */
-    constexpr int DRIVE_DISABLE_US     =  50'000;   /* 50 ms — between disable steps             */
+    constexpr int POLL_CYCLE_US        =   5'000;
+    constexpr int MODE_SETTLE_US       =  50'000;
+    constexpr int ERROR_ACK_SETTLE_US  = 100'000;
+    constexpr int DRIVE_DISABLE_US     =  50'000;
 
-    /* Retry budgets (number of POLL_CYCLE_US iterations).
-       Effective wall-time = count × POLL_CYCLE_US.                */
-    constexpr int FAULT_RESET_RETRIES        = 100;   /* 500 ms total */
-    constexpr int CIA402_TRANSITION_RETRIES  = 200;   /* 1   s  total */
-    constexpr int BRAKE_RELEASE_CYCLES       =  20;   /* 100 ms total */
+    constexpr int FAULT_RESET_RETRIES        = 100;
+    constexpr int CIA402_TRANSITION_RETRIES  = 200;
+    constexpr int BRAKE_RELEASE_CYCLES       =  20;
 
-    /* EtherCAT bring-up retries (one per ecx_statecheck call). */
     constexpr int SAFE_OP_RETRIES   = 20;
     constexpr int OPERATIONAL_RETRIES = 40;
 
-    /* PDO priming counts before requesting OPERATIONAL.
-       Sum (15) matches simple_ng.c (5 at line 385 + 10 at line 401). */
     constexpr int PRIMING_INITIAL_CYCLES = 5;
     constexpr int PRIMING_FINAL_CYCLES   = 10;
 
-    /* PDO roundtrip wait budget */
     constexpr int RECEIVE_TIMEOUT_US = 10'000;
 }
+
+/* ================================================================== */
+/* L3: typed result for bring-up helpers                              */
+/*                                                                     */
+/* Each helper that previously returned bool now returns this enum.    */
+/* OK = success; everything else is a specific failure mode.           */
+/* on_activate() switches on the value to log a meaningful reason.     */
+/* ================================================================== */
+enum class BringupResult {
+    OK,
+
+    /* init_soem failures */
+    EC_INIT_FAILED,           /* ec_init() returned 0 — interface or perms */
+    NO_SLAVES_FOUND,          /* ec_config_init() returned 0 — no slaves   */
+    INVALID_SLAVE_INDEX,      /* URDF slave_index outside discovered bus   */
+    PDO_SIZE_MISMATCH,        /* mapped bytes ≠ struct size — config bug   */
+    NULL_PDO_BUFFER,          /* slavelist[s].outputs/inputs is null       */
+
+    /* reach_safe_op / reach_operational failures */
+    SAFE_OP_TIMEOUT,          /* did not reach EC_STATE_SAFE_OP            */
+    OPERATIONAL_TIMEOUT,      /* did not reach EC_STATE_OPERATIONAL        */
+
+    /* enable_drive failures */
+    FAULT_NOT_CLEARED,        /* fault did not clear during reset retries  */
+    SHUTDOWN_FAILED,          /* CW=0x06 did not yield READY_TO_SWITCH_ON  */
+    SWITCH_ON_FAILED,         /* CW=0x07 did not yield SWITCHED_ON         */
+    ENABLE_OPERATION_FAILED,  /* CW=0x0F did not yield OPERATION_ENABLED   */
+};
+
+const char * result_str(BringupResult r);
 
 /* ================================================================== */
 /* Plugin class                                                        */
@@ -145,17 +165,15 @@ public:
     const rclcpp::Time & time, const rclcpp::Duration & period) override;
 
 private:
-  /* ros2_control buffers (SI units) */
+  /* ros2_control buffers */
   std::vector<double> hw_positions_;
   std::vector<double> hw_velocities_;
   std::vector<double> hw_velocity_commands_;
 
-  /* per-joint hardware mapping */
   std::vector<int>     joint_to_slave_;
   std::vector<double>  counts_per_rad_;
   std::vector<int32_t> last_position_counts_;
 
-  /* plugin-level config */
   std::string ifname_;
   size_t      n_joints_{0};
 
@@ -165,17 +183,17 @@ private:
   uint8_t      group_{0};
   bool         soem_running_{false};
 
-  /* convenience pointers into the IO map */
   std::vector<csv_rxpdo_t *> rxpdo_;
   std::vector<csv_txpdo_t *> txpdo_;
 
   rclcpp::Logger logger_{rclcpp::get_logger("MyCobotCSV")};
 
-  /* helpers */
-  bool init_soem();
-  bool reach_safe_op();
-  bool reach_operational();
-  bool enable_drive(int slave_idx);
+  /* helpers — L3 changed return types from bool to BringupResult */
+  BringupResult init_soem();
+  BringupResult reach_safe_op();
+  BringupResult reach_operational();
+  BringupResult enable_drive(int slave_idx);
+
   void disable_drive(int slave_idx);
   void close_soem();
   int  fieldbus_roundtrip();

@@ -1,19 +1,18 @@
 /**
- * mycobot_csv.cpp — Layer 2 refactor.
+ * mycobot_csv.cpp — Layer 3 refactor.
  *
- * L2 changes (logging only):
- *   - Severity levels reassigned by purpose:
- *       INFO  = bring-up milestones (one per activation)
- *       DEBUG = repetitive or diagnostic-only context
- *       WARN  = recoverable issues (link blips, throttled)
- *       ERROR = unrecoverable failures
- *   - Failed CiA 402 transitions now log how many retries were spent
- *     (helps tell "instant timeout" from "almost succeeded")
- *   - New DEBUG-level throttled tick in read() showing live joint state
- *     (configurable via DEBUG verbosity; off by default at INFO level)
+ * L3 changes (this file):
+ *   - Helper functions return BringupResult enum instead of bool
+ *   - Specific failure modes captured in enum value (no more "false")
+ *   - on_activate() switches on the result and logs the failure reason
+ *   - result_str() converts enum to log-friendly string
  *
- * No control flow changes. No SDO/PDO/timing changes. No constants changed.
- * Pure observability pass.
+ * Control flow is identical to L2. Every place that used to "return false"
+ * now "returns BringupResult::SOMETHING_SPECIFIC", and every place that
+ * used to "return true" now "returns BringupResult::OK". The conditions
+ * under which each return fires are unchanged.
+ *
+ * No SDO writes, PDO content, controlword values, or timing changed.
  */
 
 #include "mycobot_csv/mycobot_csv.hpp"
@@ -24,6 +23,28 @@
 #include <limits>
 
 namespace mycobot_csv {
+
+/* ============================================================================
+ * L3: BringupResult → string for logging
+ * ========================================================================== */
+const char * result_str(BringupResult r)
+{
+    switch (r) {
+        case BringupResult::OK:                       return "OK";
+        case BringupResult::EC_INIT_FAILED:           return "EC_INIT_FAILED";
+        case BringupResult::NO_SLAVES_FOUND:          return "NO_SLAVES_FOUND";
+        case BringupResult::INVALID_SLAVE_INDEX:      return "INVALID_SLAVE_INDEX";
+        case BringupResult::PDO_SIZE_MISMATCH:        return "PDO_SIZE_MISMATCH";
+        case BringupResult::NULL_PDO_BUFFER:          return "NULL_PDO_BUFFER";
+        case BringupResult::SAFE_OP_TIMEOUT:          return "SAFE_OP_TIMEOUT";
+        case BringupResult::OPERATIONAL_TIMEOUT:      return "OPERATIONAL_TIMEOUT";
+        case BringupResult::FAULT_NOT_CLEARED:        return "FAULT_NOT_CLEARED";
+        case BringupResult::SHUTDOWN_FAILED:          return "SHUTDOWN_FAILED";
+        case BringupResult::SWITCH_ON_FAILED:         return "SWITCH_ON_FAILED";
+        case BringupResult::ENABLE_OPERATION_FAILED:  return "ENABLE_OPERATION_FAILED";
+    }
+    return "UNKNOWN";
+}
 
 /* ============================================================================
  * === simple_ng.c:53-67  cia402_state_str (verbatim) ===
@@ -44,7 +65,9 @@ const char * MyCobotCSV::cia402_state_str(uint16_t status)
 }
 
 /* ============================================================================
- * === simple_ng.c:107-254  laifual_csv_config (verbatim) ===
+ * === simple_ng.c:107-254  laifual_csv_config ===
+ * Note: this function returns int (1/-1) because that's SOEM's PO2SOconfig
+ * callback contract. Cannot be changed without forking SOEM.
  * ========================================================================== */
 int MyCobotCSV::slave_csv_config(ecx_contextt * context, uint16_t slave)
 {
@@ -127,9 +150,6 @@ int MyCobotCSV::slave_csv_config(ecx_contextt * context, uint16_t slave)
     return 1;
 }
 
-/* ============================================================================
- * === simple_ng.c:88-102  fieldbus_roundtrip ===
- * ========================================================================== */
 int MyCobotCSV::fieldbus_roundtrip()
 {
     ecx_send_processdata(&context_);
@@ -139,7 +159,7 @@ int MyCobotCSV::fieldbus_roundtrip()
 /* ============================================================================
  * === simple_ng.c:257-380  init_soem ===
  * ========================================================================== */
-bool MyCobotCSV::init_soem()
+BringupResult MyCobotCSV::init_soem()
 {
     std::memset(&context_, 0, sizeof(context_));
     std::memset(io_map_, 0, sizeof(io_map_));
@@ -149,13 +169,13 @@ bool MyCobotCSV::init_soem()
         RCLCPP_ERROR(logger_,
             "ec_init failed on '%s'. Check interface name and CAP_NET_RAW.",
             ifname_.c_str());
-        return false;
+        return BringupResult::EC_INIT_FAILED;
     }
 
     if (ecx_config_init(&context_) <= 0) {
         RCLCPP_ERROR(logger_, "No EtherCAT slaves found on '%s'.", ifname_.c_str());
         ecx_close(&context_);
-        return false;
+        return BringupResult::NO_SLAVES_FOUND;
     }
     RCLCPP_INFO(logger_, "EtherCAT: %d slave(s) discovered.", context_.slavecount);
 
@@ -166,7 +186,7 @@ bool MyCobotCSV::init_soem()
                 "Joint '%s' references slave %d but bus has %d slaves.",
                 info_.joints[i].name.c_str(), s, context_.slavecount);
             ecx_close(&context_);
-            return false;
+            return BringupResult::INVALID_SLAVE_INDEX;
         }
         context_.slavelist[s].PO2SOconfig = &MyCobotCSV::slave_csv_config;
         RCLCPP_DEBUG(logger_, "Attached PO2SOconfig hook to slave %d (joint '%s').",
@@ -189,7 +209,7 @@ bool MyCobotCSV::init_soem()
             "Did slave_csv_config() succeed on every slave?",
             grp->Obytes, sizeof(csv_rxpdo_t));
         ecx_close(&context_);
-        return false;
+        return BringupResult::PDO_SIZE_MISMATCH;
     }
     if (grp->Ibytes != sizeof(csv_txpdo_t)) {
         RCLCPP_ERROR(logger_,
@@ -197,7 +217,7 @@ bool MyCobotCSV::init_soem()
             "Did slave_csv_config() succeed on every slave?",
             grp->Ibytes, sizeof(csv_txpdo_t));
         ecx_close(&context_);
-        return false;
+        return BringupResult::PDO_SIZE_MISMATCH;
     }
     RCLCPP_DEBUG(logger_, "PDO sizes verified: out=%zu bytes, in=%zu bytes.",
                  sizeof(csv_rxpdo_t), sizeof(csv_txpdo_t));
@@ -209,14 +229,14 @@ bool MyCobotCSV::init_soem()
         if (!rxpdo_[s] || !txpdo_[s]) {
             RCLCPP_ERROR(logger_, "Slave %d: null PDO buffer after mapping.", s);
             ecx_close(&context_);
-            return false;
+            return BringupResult::NULL_PDO_BUFFER;
         }
     }
 
-    return true;
+    return BringupResult::OK;
 }
 
-bool MyCobotCSV::reach_safe_op()
+BringupResult MyCobotCSV::reach_safe_op()
 {
     context_.slavelist[0].state = EC_STATE_SAFE_OP;
     ecx_writestate(&context_, 0);
@@ -226,7 +246,7 @@ bool MyCobotCSV::reach_safe_op()
         ecx_readstate(&context_);
         if (context_.slavelist[0].state >= EC_STATE_SAFE_OP) {
             RCLCPP_DEBUG(logger_, "SAFE_OP reached after %d retries.", retries);
-            return true;
+            return BringupResult::OK;
         }
         for (int s = 1; s <= context_.slavecount; ++s) {
             if (context_.slavelist[s].state == (EC_STATE_SAFE_OP + EC_STATE_ERROR) ||
@@ -241,10 +261,12 @@ bool MyCobotCSV::reach_safe_op()
             }
         }
     }
-    return context_.slavelist[0].state >= EC_STATE_SAFE_OP;
+    return (context_.slavelist[0].state >= EC_STATE_SAFE_OP)
+         ? BringupResult::OK
+         : BringupResult::SAFE_OP_TIMEOUT;
 }
 
-bool MyCobotCSV::reach_operational()
+BringupResult MyCobotCSV::reach_operational()
 {
     for (size_t i = 0; i < n_joints_; ++i) {
         int s = joint_to_slave_[i];
@@ -274,16 +296,16 @@ bool MyCobotCSV::reach_operational()
         }
         if (all_op) {
             RCLCPP_DEBUG(logger_, "OPERATIONAL reached after %d retries.", retries);
-            return true;
+            return BringupResult::OK;
         }
     }
-    return false;
+    return BringupResult::OPERATIONAL_TIMEOUT;
 }
 
 /* ============================================================================
  * === simple_ng.c:446-517  cia402_enable ===
  * ========================================================================== */
-bool MyCobotCSV::enable_drive(int s)
+BringupResult MyCobotCSV::enable_drive(int s)
 {
     uint16_t status;
     int retries;
@@ -308,7 +330,7 @@ bool MyCobotCSV::enable_drive(int s)
             RCLCPP_ERROR(logger_,
                 "Slave %d: fault did not clear after %d retries (sw=0x%04X). Check drive's error register (0x603F).",
                 s, timing::FAULT_RESET_RETRIES, status);
-            return false;
+            return BringupResult::FAULT_NOT_CLEARED;
         }
     }
 
@@ -324,7 +346,7 @@ bool MyCobotCSV::enable_drive(int s)
         RCLCPP_ERROR(logger_,
             "Slave %d: failed Shutdown after %d/%d retries. sw=0x%04X (%s)",
             s, retries, timing::CIA402_TRANSITION_RETRIES, status, cia402_state_str(status));
-        return false;
+        return BringupResult::SHUTDOWN_FAILED;
     }
     RCLCPP_DEBUG(logger_, "Slave %d: Shutdown OK after %d retries.", s, retries);
 
@@ -340,7 +362,7 @@ bool MyCobotCSV::enable_drive(int s)
         RCLCPP_ERROR(logger_,
             "Slave %d: failed Switch On after %d/%d retries. sw=0x%04X (%s)",
             s, retries, timing::CIA402_TRANSITION_RETRIES, status, cia402_state_str(status));
-        return false;
+        return BringupResult::SWITCH_ON_FAILED;
     }
     RCLCPP_DEBUG(logger_, "Slave %d: Switch On OK after %d retries.", s, retries);
 
@@ -356,7 +378,7 @@ bool MyCobotCSV::enable_drive(int s)
         RCLCPP_ERROR(logger_,
             "Slave %d: failed Enable Operation after %d/%d retries. sw=0x%04X (%s)",
             s, retries, timing::CIA402_TRANSITION_RETRIES, status, cia402_state_str(status));
-        return false;
+        return BringupResult::ENABLE_OPERATION_FAILED;
     }
     RCLCPP_DEBUG(logger_, "Slave %d: Enable Operation OK after %d retries.", s, retries);
 
@@ -372,7 +394,7 @@ bool MyCobotCSV::enable_drive(int s)
     RCLCPP_INFO(logger_,
         "Slave %d: OPERATION_ENABLED, brake released. position_actual=%d counts.",
         s, txpdo_[s]->position_actual);
-    return true;
+    return BringupResult::OK;
 }
 
 void MyCobotCSV::disable_drive(int s)
@@ -505,26 +527,30 @@ hardware_interface::CallbackReturn MyCobotCSV::on_activate(
     RCLCPP_INFO(logger_, "Activating MyCobotCSV (%zu joint(s) on '%s')...",
                 n_joints_, ifname_.c_str());
 
-    if (!init_soem()) return hardware_interface::CallbackReturn::ERROR;
+    if (auto r = init_soem(); r != BringupResult::OK) {
+        RCLCPP_ERROR(logger_, "Activation failed in init_soem(): %s", result_str(r));
+        return hardware_interface::CallbackReturn::ERROR;
+    }
     soem_running_ = true;
 
-    if (!reach_safe_op()) {
-        RCLCPP_ERROR(logger_, "Failed to reach SAFE_OP — aborting activation.");
+    if (auto r = reach_safe_op(); r != BringupResult::OK) {
+        RCLCPP_ERROR(logger_, "Activation failed reaching SAFE_OP: %s", result_str(r));
         close_soem();
         return hardware_interface::CallbackReturn::ERROR;
     }
 
-    if (!reach_operational()) {
-        RCLCPP_ERROR(logger_, "Failed to reach OPERATIONAL — aborting activation.");
+    if (auto r = reach_operational(); r != BringupResult::OK) {
+        RCLCPP_ERROR(logger_, "Activation failed reaching OPERATIONAL: %s", result_str(r));
         close_soem();
         return hardware_interface::CallbackReturn::ERROR;
     }
 
     for (size_t i = 0; i < n_joints_; ++i) {
         int s = joint_to_slave_[i];
-        if (!enable_drive(s)) {
-            RCLCPP_ERROR(logger_, "Drive enable failed for joint '%s' (slave %d).",
-                         info_.joints[i].name.c_str(), s);
+        if (auto r = enable_drive(s); r != BringupResult::OK) {
+            RCLCPP_ERROR(logger_,
+                "Drive enable failed for joint '%s' (slave %d): %s",
+                info_.joints[i].name.c_str(), s, result_str(r));
             close_soem();
             return hardware_interface::CallbackReturn::ERROR;
         }
@@ -570,10 +596,6 @@ hardware_interface::return_type MyCobotCSV::read(
         last_position_counts_[i] = cnt;
     }
 
-    /* Throttled DEBUG-level diagnostic — at INFO log level this is silent.
-       Useful when troubleshooting drift or feedback issues without needing
-       to subscribe to /joint_states. Run with --ros-args --log-level debug
-       to see it. */
     static rclcpp::Clock dbg_clock(RCL_STEADY_TIME);
     if (n_joints_ > 0) {
         RCLCPP_DEBUG_THROTTLE(logger_, dbg_clock, 500,
